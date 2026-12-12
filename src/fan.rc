@@ -1,0 +1,24 @@
+#include <windows.h>
+#include "version.h"
+1 RT_MANIFEST "src/FonControl.manifest"
+101 ICON "src/fan.ico"
+1 VERSIONINFO
+ FILEVERSION FC_RESOURCE_VERSION
+ PRODUCTVERSION FC_RESOURCE_VERSION
+ FILETYPE 1
+ BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+ BLOCK "080404b0"
+ BEGIN
+ VALUE "FileDescription", "FonControl - V16"
+ VALUE "FileVersion", FC_VERSION
+ VALUE "ProductName", "FonControl"
+ VALUE "ProductVersion", FC_VERSION
+ END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+ VALUE "Translation", 0x0804, 1200
+ END
+ END

@@ -1,0 +1,42 @@
+name: Windows release
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.event.created && !github.event.deleted && github.ref_type == 'tag'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build, test and package a matching stable tag
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-Command g++,windres,python
+          .\release.ps1 -Tag $env:GITHUB_REF_NAME
+      - name: Publish binary and SHA-256 checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $zip = "dist/FonControl-$tag-win64.zip"
+          $notes = "Windows x64 · HASEE CNP6S + llano V16 (374A:B101, revision 1601). 解压后运行 FonControl.exe。初次启动仅监测，默认关闭本地日志。升级前请完全退出旧版本。"
+          gh release create $tag $zip "$zip.sha256" --verify-tag --title "FonControl $tag" --notes $notes --generate-notes
+          if ($LASTEXITCODE) { throw 'Release upload failed' }

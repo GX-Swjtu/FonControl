@@ -1,0 +1,19 @@
+# Private measurements, diagnostics, local settings and local releases
+/build/
+/dist/
+*.exe
+*.zip
+*.res
+*.pdb
+*.bin
+*.tmp
+*.jsonl
+*.csv
+!/data/*.csv
+/*-confirmation.txt
+.env*
+__pycache__/
+*.py[cod]
+.vs/
+.vscode/
+.idea/
