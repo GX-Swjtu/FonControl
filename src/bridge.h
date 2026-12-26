@@ -5,7 +5,7 @@ namespace fc {
 constexpr UINT SyncPanel=WM_APP+51,Changed=WM_APP+52,RestorePanel=WM_APP+53,ShutdownPanel=WM_APP+54;
 constexpr int ReadView=1,Detach=2;
 constexpr wchar_t PanelClass[]=L"FonControl.V16.Panel";
-constexpr DWORD Magic=0x46433133;
+constexpr DWORD Magic=0x46433135;
 enum Response {NoReply,Done,Failed,Exiting};
 // An unnamed, inherited section for just one panel. Only the child submits
 // commands. The core writes snapshots only in response to a synchronous request.

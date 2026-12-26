@@ -6,7 +6,7 @@ from collections import Counter, defaultdict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
-LABELS = {"action", "mode", "reason", "event", "outcome", "version", "local_time"}
+LABELS = {"action", "mode", "reason", "event", "outcome", "version", "local_time", "quiet_state"}
 FILES = ("fan", "samples", "events", "filter")
 REQUIRED = {
     "fan": "event mode samples valid writes mean_cpu_pwm_pct mean_gpu_pwm_pct pad_min pad_max pad_last "
@@ -135,30 +135,40 @@ class Replay:
     """Change only the delay. Freeze observed demand and compensation."""
     def __init__(self, delay):
         self.delay = delay
-        self.down = self.target = self.pad = self.changes = self.total = self.n = 0
+        self.down = self.target = self.pad = self.changes = self.total = self.n = self.surplus = 0
 
-    def step(self, row, reset):
+    def step(self, row, reset, early=False):
         if reset:
-            self.pad, self.down = row["pad_before"], 0
+            self.pad, self.down, self.surplus = row["pad_before"], 0, 0
         goal = row["base"] + row["trim"]
         prev = self.pad
         if goal >= self.pad:
-            self.pad, self.down = goal, 0
+            self.pad, self.down, self.surplus = goal, 0, 0
         else:
+            ct, gt = row.get("cpu_temp_raw", -1), row.get("gpu_temp_raw", -1)
+            qualifies = (early and self.pad >= 900 and goal <= self.pad-300 and
+                         0 < ct <= 80 and 0 < gt <= 75 and 1000 <= row.get("dt_ms", 0) <= 2500)
+            self.surplus = self.surplus+2 if qualifies else 0
             self.target = max(goal, self.target) if self.down else goal
             self.down += 2
-            if self.down >= self.delay:
+            if self.surplus >= 6 and goal <= 700 and ct <= 65 and gt <= 65:
+                self.pad -= 150
+                self.down = self.surplus = 0
+            elif self.down >= self.delay:
                 self.pad = max(self.target, self.pad - 100)
-                self.down = 0
+                self.down = self.surplus = 0
         self.changes += self.pad != prev
         self.total += self.pad
         self.n += 1
         return self.pad
 
 
-def samples(data):
+def samples(data, early_sessions=frozenset()):
     sims = [Replay(d) for d in (8, 16, 30)]
     prev = None
+    last_protection = None
+    protections = 0
+    zero_pwm = defaultdict(Counter)
     actions = Counter()
     stopped = Counter()
     unmatched = Counter()
@@ -166,8 +176,27 @@ def samples(data):
     gaps = counted = mismatch = 0
     for r in data:
         actions[r["action"]] += 1
+        if r["action"] == "sensor_fallback":
+            if last_protection != (r["session"], r["tick"]-1) or not 0 < r["dt_ms"] <= 3500:
+                protections += 1
+            last_protection = (r["session"], r["tick"])
+        else:
+            last_protection = None
+        # Count conflicting raw readings before excluding invalid RPM. Use
+        # the pad setting BEFORE this decision, not the fallback it may cause.
+        if r["mode"] == "auto" and r["pad_before"] > 0:
+            for fan in ("cpu", "gpu"):
+                period = r.get(fan + "_period", -1)
+                if r[fan + "_raw"] == 0 and 0 <= period <= 65535:
+                    group = zero_pwm[fan.upper(), r["pad_before"]]
+                    group["total"] += 1
+                    group["nonzero"] += period > 0
         if (r["mode"] != "auto" or not r["valid"] or not r["pad_before"]
-                or not r["pad_after"] or r["action"] == "write_failed"):
+                or not r["pad_after"] or r["action"] in ("write_failed", "power_resume")):
+            prev = None
+            continue
+        # Replay is calibrated for the regular curve only.
+        if r.get("quiet_rpm") and min(r["pad_before"], r["pad_after"]) < 500:
             prev = None
             continue
         reset = (prev is None or r["session"] != prev["session"] or r["tick"] != prev["tick"] + 1
@@ -190,7 +219,7 @@ def samples(data):
             b["rpm"] += r["rpm_high"]
             b["eligible"] += r["filter_counted"]
         for sim in sims:
-            p = sim.step(r, reset)
+            p = sim.step(r, reset, r["session"] in early_sessions)
             if sim.delay == 16:
                 mismatch += p != r["pad_after"]
         prev = r
@@ -198,12 +227,16 @@ def samples(data):
     if stopped:
         print("有效自动采样中的内扇停转次数（每个采样点计一次）", dict(stopped))
     if actions["sensor_fallback"]:
-        print(f"保护采样 {actions['sensor_fallback']} 次，未计入有效停转或回放。1.1 版的无效读数不能区分停转和故障。")
+        print(f"保护采样 {actions['sensor_fallback']} 次，合计 {protections} 段，未计入有效停转或回放。1.1 版的无效读数不能区分停转和故障。")
+    if zero_pwm:
+        print("自动跟随时，按调速前的底座设定统计零占空比采样。非零周期可能包括无效码，无法据此确认气流带转。")
+        for (fan, pad), group in sorted(zero_pwm.items()):
+            print(f"  {fan}  底座 {pad} RPM  测速周期非零 {group['nonzero']}/{group['total']} 次")
     n = sims[0].n
     if not n:
         print("没有可回放的自动跟随采样。")
         return
-    print(f"有效 {n} 次，滤网可用 {counted} 次，采样中断或设备变更 {gaps} 处。现行 16 秒规则与回读不同 {mismatch} 次。")
+    print(f"有效 {n} 次，滤网可用 {counted} 次，采样中断或设备变更 {gaps} 处。按会话版本回放与回读不同 {mismatch} 次。")
     for duty, b in sorted(feedback.items()):
         print(f"  {duty}%  采样 {b['ticks']} 次，反馈评估 {b['eval']} 次，补偿触顶 {b['max']} 次，"
               f"滤网有效 {b['eligible']} 次，其中补偿偏高 {b['extra']} 次、双扇偏高 {b['rpm']} 次（可重叠）")
@@ -211,7 +244,7 @@ def samples(data):
         print(f"  未标定占比 {100*sum(unmatched.values())/n:.1f}%，最常见的 CPU/GPU 原码组合及样本数")
         for (c, g), m in unmatched.most_common(5):
             print(f"    {c}/{g}  {m} 次")
-    print("固定实际需求和补偿，只比较降速延迟。没有模拟改变设定后气流、温度和反馈的新变化。")
+    print("固定实际需求和补偿，只比较常规降速延迟。1.6.2 至 1.6.6 保留高档提前回落。开机恢复独立分段。没有模拟气流、温度和反馈的新变化。")
     for sim in sims:
         print(f"  延迟 {sim.delay:2} 秒  改档 {sim.changes:5} 次  平均设定 {sim.total/sim.n:.1f} RPM")
     if mismatch:
@@ -236,7 +269,7 @@ def adjustments(data):
             continue
         latency[r["write_ms"]] += 1
         delta = r["readback"] - r["old_pad"]
-        if r["mode"] == "auto" and r["reason"] not in ("auto_start", "sensor_fallback") and delta:
+        if r["mode"] == "auto" and r["reason"] not in ("auto_start", "sensor_fallback", "power_resume") and delta:
             if prev and r["session"] == prev["session"] and r["old_pad"] == prev["readback"]:
                 gap = datetime.fromisoformat(r["local_time"]) - datetime.fromisoformat(prev["local_time"])
                 reverse += 0 <= gap.total_seconds() <= 30 and delta*(prev["readback"] - prev["old_pad"]) < 0
@@ -290,6 +323,92 @@ def filters(data):
     print("只比较相同档位，注意样本量。偏离和补偿都不能直接换算气压或积灰量。")
 
 
+def trial_stats(data):
+    """Credit elapsed time to a matching pair of USB readbacks, never a request."""
+    totals = defaultdict(Counter)
+    by_case = defaultdict(Counter)
+    prev = None
+    for row in data:
+        trial, floor = row.get("trial_id", 0), row.get("quiet_rpm", 0)
+        if trial <= 0 or floor not in (325, 300):
+            prev = None
+            continue
+        arm = "A" if floor == 325 else "B"
+        night = row["local_time"][11:13] < "07"
+        keys = [(trial, arm, "全天")]
+        if night:
+            keys.append((trial, arm, "夜间"))
+        for key in keys:
+            c = totals[key]
+            c["samples"] += 1
+            c["outside"] += row["mode"] != "auto"
+            c["failure"] += row["action"] == "write_failed"
+            c["guard"] += row["action"] == "sensor_fallback"
+            c["spike"] += row.get("quiet_state") == "night_spike"
+            c["rejected"] += row.get("quiet_state") == "rejected" and row["action"] == "write_failed"
+        dt = row["dt_ms"]
+        if (not prev or prev["session"] != row["session"] or prev["tick"]+1 != row["tick"]
+                or prev["trial_id"] != trial or prev["quiet_rpm"] != floor
+                or not 1000 <= dt <= 3500 or row.get("missed")
+                or prev["mode"] != "auto" or row["mode"] != "auto"
+                or prev["action"] == "write_failed" or row["action"] == "power_resume"
+                or prev["pad_after"] != row["pad_before"]
+                or prev["pad_after"] <= 0 or prev.get("requested") != prev["pad_after"]):
+            prev = row
+            continue
+        pad = prev["pad_after"]
+        cp, gp = prev["cpu_raw"], prev["gpu_raw"]
+        case = {(0, 0): "双停", (71, 71): "双扇28%", (102, 0): "仅CPU40%"}.get((cp, gp), "其他")
+        for key in keys:
+            if key[2] == "夜间" and (prev["local_time"][:10] != row["local_time"][:10]
+                                    or prev["local_time"][11:13] >= "07"):
+                continue
+            c = totals[key]
+            c["ms"] += dt
+            c["under"] += dt * (pad <= 400)
+            c["minimum"] += dt * (pad == floor)
+            c["changes"] += row["pad_after"] != pad and row["action"] != "write_failed"
+            if pad >= 500 or not prev["valid"]:
+                continue
+            group = by_case[key, case, pad]
+            group["ms"] += dt
+            group["cool"] += dt * bool(prev.get("night_cool"))
+            group["temp"] += prev["cpu_temp_raw"] * dt
+            group["speed"] += prev["cpu_rpm"] * dt
+            group["peak"] = max(group["peak"], prev["cpu_temp_raw"])
+            group["wake"] += case == "双停" and bool(row["cpu_raw"] or row["gpu_raw"])
+            group["raised"] += row["pad_after"] > pad and row["action"] != "write_failed"
+            group["thermal"] += row.get("quiet_state") in ("night_warm", "warm")
+            group["fast"] += row.get("quiet_state") in ("night_rpm", "rpm_high")
+            group["invalid"] += not row["valid"]
+        prev = row
+    return totals, by_case
+
+
+def quiet_report(directory):
+    quality = Counter()
+    totals, groups = trial_stats(rows(directory, "samples", quality=quality))
+    print("夜间按本地 00:00–07:00 统计，包含在全天内。只累计连续自动采样间回读一致的 USB 设定。")
+    for key, c in sorted(totals.items()):
+        trial, arm, period = key
+        print(f"\n对照 {trial}  {arm} 组  {period}  已核对 {c['ms']/60000:.1f} 分钟，"
+              f"≤400 RPM {c['under']/60000:.1f} 分钟（{100*c['under']/max(1,c['ms']):.1f}%），改档 {c['changes']} 次")
+        print(f"  采样 {c['samples']} 次，未自动跟随 {c['outside']} 次，保护 {c['guard']} 次，"
+              f"写入失败 {c['failure']} 次，300 档回读不符 {c['rejected']} 次，短时温升 {c['spike']} 次")
+        for (k, case, pad), g in sorted(groups.items()):
+            if k == key:
+                print(f"  {case}  {pad} RPM  {g['ms']/60000:.1f} 分钟，夜间单扇冷稳 {g['cool']/60000:.1f} 分钟，"
+                      f"CPU 均温/最高 {g['temp']/g['ms']:.1f}/{g['peak']}°C，内扇均速 {g['speed']/g['ms']:.0f}，"
+                      f"升档 {g['raised']} 次，内扇启动 {g['wake']} 次，温升/转速超限 {g['thermal']}/{g['fast']} 次，"
+                      f"读数无效 {g['invalid']} 次")
+        if not c["minimum"]:
+            print("  最低档没有连续回读，尚不能评价该档。")
+    if not totals:
+        print("尚未读到六天对照记录。")
+    print(f"坏行 {quality['samples','bad']}，不可读分卷 {quality['samples','unreadable']}，丢行 {quality['samples','lost']}。"
+          "按相同工况比较。设定值无法证明实际风量、正压或噪声水平。")
+
+
 def summarize(directory, tail=0, days=0, quick=False):
     since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S") if days else ""
     quality = Counter()
@@ -301,7 +420,14 @@ def summarize(directory, tail=0, days=0, quick=False):
     for family, report in zip(FILES, (minutes, samples, adjustments, filters)):
         if quick and family == "samples":
             continue
-        report(rows(directory, family, since, quality))
+        data = rows(directory, family, since, quality)
+        if family == "samples":
+            # Start markers may precede the requested date range.
+            early = {r["session"] for r in rows(directory, "filter")
+                     if r["event"] == "start" and r.get("version") in ("1.6.2", "1.6.3", "1.6.4", "1.6.5", "1.6.6") and "session" in r}
+            samples(data, early)
+        else:
+            report(data)
         print(f"  {family} 记录 {quality[family,'count']} 行，坏行 {quality[family,'bad']}，"
               f"无法识别的文件 {quality[family,'unreadable']}，缓存丢行 {quality[family,'lost']}")
         if quality[family, "count"]:
@@ -314,5 +440,9 @@ if __name__ == "__main__":
     parser.add_argument("--tail", type=int, default=0, help="从最近 N 个完整分钟的起点开始")
     parser.add_argument("--days", type=int, default=0, help="只分析最近 N 天")
     parser.add_argument("--quick", action="store_true", help="跳过逐次采样和降速回放")
+    parser.add_argument("--quiet", action="store_true", help="单独分析六天静音对照，读取全部保留的采样分卷")
     args = parser.parse_args()
-    summarize(args.dir, max(0, args.tail), max(0, args.days), args.quick)
+    if args.quiet:
+        quiet_report(args.dir)
+    else:
+        summarize(args.dir, max(0, args.tail), max(0, args.days), args.quick)

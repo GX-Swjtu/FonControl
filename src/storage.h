@@ -80,6 +80,23 @@ inline bool load(const wstring& dir,Settings& s){
         s.filter.expire(time(nullptr));
     }return ok;
 }
+inline bool saveQuiet(const wstring& dir,const QuietPlan& q){
+    if(dir.empty()||!q.valid())return false;
+    auto tmp=dir+L"\\quiet.tmp";
+    FILE* f=_wfopen(tmp.c_str(),L"wb");
+    if(!f)return false;
+    bool ok=fwrite(&q,sizeof q,1,f)==1;
+    if(fclose(f)!=0||!ok)return false;
+    return MoveFileExW(tmp.c_str(),(dir+L"\\quiet.bin").c_str(),MOVEFILE_REPLACE_EXISTING)!=FALSE;
+}
+inline QuietPlan loadQuiet(const wstring& dir){
+    if(dir.empty())return {};
+    FILE* f=_wfopen((dir+L"\\quiet.bin").c_str(),L"rb");
+    if(!f)return {};
+    QuietPlan q{};
+    bool ok=fread(&q,sizeof q,1,f)==1&&fgetc(f)==EOF&&!ferror(f)&&q.valid();
+    fclose(f);return ok?q:QuietPlan{};
+}
 struct Journal {
     wstring dir;
     string pending;
@@ -128,7 +145,7 @@ struct Journal {
         if(limit<capacity){
             if(!trimParts(dir,L"fan",header,limit/16))return false;
             for(auto file:{&detail.raw,&detail.actions,&detail.maintenance})
-                if(!trimParts(dir,file->name,file->header,limit/16))return false;
+                if(!trimParts(dir,file->name,file->header,limit/16,file->legacy))return false;
         }
         capacity=limit;return true;
     }

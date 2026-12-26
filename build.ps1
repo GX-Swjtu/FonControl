@@ -14,6 +14,14 @@ try {
     }
     & windres src/fan.rc -O coff -o build/fan.res
     if ($LASTEXITCODE) { throw 'Resource build failed' }
+    # Some MinGW releases inject a second manifest alongside our DPI-aware one.
+    $specs = (& g++ -dumpspecs) -join "`n"
+    $defaultManifest = '%{!shared:%:if-exists(default-manifest.o%s)}'
+    if ($specs -match '(?m)^\*endfile:\n([^\n]+)' -and $Matches[1].Contains($defaultManifest)) {
+        $endFiles = $Matches[1].Replace($defaultManifest, '')
+        [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'build\foncontrol.specs'), "*endfile:`n$endFiles`n`n")
+        $flags += '-specs=build/foncontrol.specs'
+    }
     if ($Preview) {
         & g++ @flags -DPANEL_TEST -municode -mwindows src/main.cpp build/fan.res -o build/preview-ui.exe @libs
         if ($LASTEXITCODE) { throw 'Preview build failed' }

@@ -30,14 +30,21 @@ inline uint64_t sessionId(){
 }
 // File sizes are fixed. Capacity changes only change the number of retained volumes.
 // Name .previous is also the original summary's archive in v1.0.
-inline bool knownLog(const wstring& path,const char* header){
+struct PreviousHeaders {
+    const char *first,*second;
+    PreviousHeaders(const char* a=nullptr,const char* b=nullptr):first(a),second(b){}
+    bool matches(const char* s)const{
+        return (first&&!strcmp(first,s))||(second&&!strcmp(second,s));
+    }
+};
+inline bool knownLog(const wstring& path,const char* header,PreviousHeaders legacy={}){
     FILE* f=_wfopen(path.c_str(),L"rb");
     if(!f)return false;
     char buf[1024]{};
-    const bool ok=fgets(buf,sizeof(buf),f)&&!strcmp(buf,header);
+    const bool ok=fgets(buf,sizeof(buf),f)&&((header&&!strcmp(buf,header))||legacy.matches(buf));
     fclose(f);return ok;
 }
-inline bool trimParts(const wstring& dir,const wchar_t* family,const char* header,int keep){
+inline bool trimParts(const wstring& dir,const wchar_t* family,const char* header,int keep,PreviousHeaders legacy={}){
     if(dir.empty())return false;
     for(int i=31;i>=keep;i--){
         wstring path=partName(dir,family,i);
@@ -47,12 +54,12 @@ inline bool trimParts(const wstring& dir,const wchar_t* family,const char* heade
             continue;
         }
         if((attr&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))||
-            !knownLog(path,header)||!DeleteFileW(path.c_str()))return false;
+            !knownLog(path,header,legacy)||!DeleteFileW(path.c_str()))return false;
     }
     return true;
 }
 inline bool appendCSV(const wstring& dir,const wchar_t* family,const char* header,
-                     string& pending,unsigned segment,int parts){
+                     string& pending,unsigned segment,int parts,PreviousHeaders legacy={}){
     if(pending.empty())return true;
     if(dir.empty()||pending.size()+strlen(header)>segment||parts<2||parts>32)return false;
     auto file=partName(dir,family,0);
@@ -61,7 +68,10 @@ inline bool appendCSV(const wstring& dir,const wchar_t* family,const char* heade
     if(!exists&&GetLastError()!=ERROR_FILE_NOT_FOUND)return false;
     if(exists&&(a.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))return false;
     bool head=!exists || a.nFileSizeLow==0;
-    if(exists&&(a.nFileSizeHigh||uint64_t(a.nFileSizeLow)+pending.size()+(head?strlen(header):2)>segment)){
+    // Rotate an old schema intact before the first batch of new data.
+    // Never mix row widths or rotate a file with an unrecognized header.
+    bool migrate=!head&&legacy.first&&knownLog(file,nullptr,legacy);
+    if(exists&&(migrate||a.nFileSizeHigh||uint64_t(a.nFileSizeLow)+pending.size()+(head?strlen(header):2)>segment)){
         // Check headers before replacing any archive, including the oldest one.
         for(int i=0;i<parts;i++){
             auto path=partName(dir,family,i);
@@ -70,7 +80,7 @@ inline bool appendCSV(const wstring& dir,const wchar_t* family,const char* heade
                 if(GetLastError()!=ERROR_FILE_NOT_FOUND)return false;
                 continue;
             }
-            if((attr&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))||!knownLog(path,header))return false;
+            if((attr&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))||!knownLog(path,header,legacy))return false;
         }
         for(int i=parts-1;i>0;i--){
             auto src=partName(dir,family,i-1),dst=partName(dir,family,i);
@@ -105,16 +115,17 @@ inline bool appendCSV(const wstring& dir,const wchar_t* family,const char* heade
 struct Stream {
     const wchar_t* name;
     const char* header;
+    PreviousHeaders legacy;
     unsigned segment;
     string buffer;
     unsigned lost=0;
-    Stream(const wchar_t* f,const char* h,unsigned n):name(f),header(h),segment(n){}
+    Stream(const wchar_t* f,const char* h,unsigned n,PreviousHeaders old={}):name(f),header(h),legacy(old),segment(n){}
     void add(const string& line){
         if(buffer.size()+line.size()+20>64*1024){
             lost=min(lost+1,10000000u);return;
         }
         buffer+=line;buffer+=",";buffer+=to_string(lost);buffer+="\r\n";lost=0;
     }
-    bool flush(const wstring& dir,int parts){return appendCSV(dir,name,header,buffer,segment,parts);}
+    bool flush(const wstring& dir,int parts){return appendCSV(dir,name,header,buffer,segment,parts,legacy);}
 };
 } // namespace fc

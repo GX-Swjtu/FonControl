@@ -6,7 +6,8 @@ int preview(){
     if(!diagnostics)return 3;
     ULONG_PTR token{};Gdiplus::GdiplusStartupInput input;
     if(Gdiplus::GdiplusStartup(&token,&input,nullptr)!=Gdiplus::Ok)return 1;
-    app.mode=Auto;app.online=true;app.fan={3346,2940,102,102,45,20,true};
+    app.mode=Auto;app.online=true;app.pad.canWrite=true;app.fan={3346,2940,102,102,45,20,true};
+    app.packet={0,128,8,0,1,2,2,128,0};checksum(app.packet);app.resumePower=true;
     app.rpm=500;app.base=500;app.curve.good=true;
     app.cfg.filter.seconds=42000;app.cfg.filter.cell[0].score=2;
     view.capture(app,true);
@@ -39,7 +40,14 @@ int preview(){
         DeleteObject(bmp);DeleteDC(mem);ReleaseDC(nullptr,dc);
     };
     for(int dpi:{96,120,144,192,82}){
+        view.plan.choose(QuietTrial,time(nullptr));view.minimum=325;
+        save(Control,dpi,L"trial");
+        view.plan.choose(QuietFast,time(nullptr));view.minimum=300;
+        save(Control,dpi,L"quiet");
+        view.plan={};view.minimum=0;
         save(Home,dpi,L"overview");save(Control,dpi,L"control");save(Care,dpi,L"care");save(Options,dpi,L"options");
+        ui.readLight();save(Device,dpi,L"lighting");
+        ui.lamp.effect=3;save(Device,dpi,L"lighting-edit");
         ui.about=true;ui.updates.latest=parseTag(L"v" FC_VERSION_W);
         save(Options,dpi,L"about");ui.about=false;
     }
@@ -57,6 +65,10 @@ int preview(){
     view.history.add(124000,1100,app.fan);save(Home,96,L"fallback");
     app.mode=Observe;app.online=false;app.fan=Fans{};view.capture(app,true);
     view.history={};save(Home,96,L"offline");save(Control,96,L"disconnected");
+    app.reason=AwaitPower;app.resumePower=true;view.capture(app,true);save(Control,96,L"power-wait");
+    app.reason=PoweredOff;app.packet[3]=1;checksum(app.packet);view.capture(app,true);save(Home,96,L"power-off");
+    ui.readLight();save(Device,96,L"device-off");save(Control,96,L"control-off");
+    app.reason=WakeFailed;view.capture(app,true);save(Control,96,L"power-failed");
     view.cfg.filter.flagged=true;view.cfg.filter.cell[1].score=6;save(Care,96,L"alarm");
     view.cfg.filter.serviceHours=0;view.cfg.logs=0;save(Options,96,L"off");
     Gdiplus::GdiplusShutdown(token);return 0;

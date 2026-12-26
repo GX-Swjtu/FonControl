@@ -1,6 +1,6 @@
 #pragma once
-#define FC_VERSION "1.5.0"
-#define FC_RESOURCE_VERSION 1,5,0,0
+#define FC_VERSION "1.6.6"
+#define FC_RESOURCE_VERSION 1,6,6,0
 #define FC_WIDE_(x) L##x
 #define FC_WIDE(x) FC_WIDE_(x)
 #define FC_VERSION_W FC_WIDE(FC_VERSION)

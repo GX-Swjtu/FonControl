@@ -18,29 +18,40 @@ constexpr COLORREF series[]={RGB(0,135,108),RGB(39,112,204),RGB(134,80,192)};
 constexpr wchar_t ClassName[]=L"FonControl.V16.Window";
 enum Action {Home=101,Care,Options,Follow,Pause,Minus,Plus,Lock,Once,ResetFilter,
     Remind,Hours,Startup,Logging,Folder,Exit,Hide,Show,SaveLogs,Capacity,Control,
-    GeneralTab,AboutTab,Repo,Releases,CheckNow,AutoCheck};
-enum Style {Nav,Plain,Primary,Secondary,Toggle,Choice,Link,Step,Tab};
+    GeneralTab,AboutTab,Repo,Releases,CheckNow,AutoCheck,QuietMenu,ResumePower,
+    Device,PowerOn,PowerOff,LightSwitch,LightApply,LightReset,Brightness,
+    EffectFirst=160,EffectLast=163,ColorFirst=170,ColorLast=174,SpeedFirst=180,SpeedLast=183};
+enum Style {Nav,Plain,Primary,Secondary,Toggle,Choice,Link,Step,Tab,Segment,Slider};
 struct Btn {int id,x,y,w,h;wstring text;Style style;HWND hwnd;bool enabled;};
-inline bool isPage(int id){return id==Home||id==Control||id==Care||id==Options;}
+inline bool isPage(int id){return id==Home||id==Control||id==Care||id==Options||id==Device;}
 // Only this plain snapshot crosses the process boundary. The UI has no device handles.
 struct PanelState {
     Settings cfg{};
+    QuietPlan plan{};
+    int minimum=0;
+    bool quietStatus=false;
     History history{};
     SYSTEMTIME sampled{};
-    int down=0;
+    int waitSeconds=0;
+    bool peakDrop=false;
     Mode mode=Observe;
     Reason reason=Normal;
     Fans fan{};
     Packet packet{};
     bool online=false,transition=false,saved=true,failed=false,canHide=false;
-    bool ecoAccepted=false;
+    bool ecoAccepted=false,resumePower=false,standby=false,writable=false;
+    bool controllable()const{return writable&&(online||standby);}
+    bool canFollow()const{return controllable()&&fan.ok&&mode!=Auto;}
     int rpm=0,base=0,trim=0,pending=0;
     wchar_t status[128]{};
     template<class A> void capture(const A& app,bool tray){
-        down=app.curve.down;
+        waitSeconds=app.curve.down?app.curve.waitRemaining(app.fan,app.base+app.trim):0;
+        peakDrop=app.curve.fastDrop;
+        plan=app.quiet.plan;minimum=app.quiet.rpm;
+        quietStatus=app.quiet.since>=0||app.quiet.rejected;
         cfg=app.cfg;mode=app.mode;reason=app.reason;fan=app.fan;packet=app.packet;
-        online=app.online;transition=app.transition;saved=app.saved;
-        failed=app.journal.failed;canHide=tray;
+        online=app.online;transition=app.transition;saved=app.saved;resumePower=app.resumePower;standby=app.standby();
+        failed=app.journal.failed;canHide=tray;writable=app.pad.canWrite;
         rpm=app.rpm;base=app.base;trim=app.trim;pending=int(app.journal.buffered());
         lstrcpynW(status,app.statusText().c_str(),128);
     }
@@ -54,6 +65,22 @@ struct Panel {
     vector<Btn> items;
     bool login=false,stale=false;
     bool about=false;
+    Light lamp{};
+    bool lightReady()const{return a.online&&a.writable&&Light::from(a.packet).supported();}
+    bool changedLight()const{return lightReady()&&lamp.pack()!=Light::from(a.packet).pack();}
+    void readLight(){
+        lamp=Light::from(a.packet);
+        if(!lamp.supported())lamp=Light{};
+    }
+    void adjustBrightness(int value){
+        lamp.brightness=clamp(value,0,255);
+        for(auto& b:items)if(b.id==LightApply||b.id==LightReset){
+            b.enabled=changedLight();EnableWindow(b.hwnd,b.enabled);
+        }
+        auto track=GetDlgItem(win,Brightness);
+        SetWindowTextW(track,format(L"亮度 %d%%",percent(lamp.brightness)).c_str());
+        InvalidateRect(track,nullptr,FALSE);InvalidateRect(win,nullptr,FALSE);
+    }
     ReleaseCheck updates;
     wstring note;
     ULONGLONG noteUntil=0;
@@ -123,6 +150,26 @@ struct Panel {
     void status(const wstring& s){note=s;noteUntil=GetTickCount64()+4500;if(win)InvalidateRect(win,nullptr,FALSE);}
     static LRESULT CALLBACK hover(HWND b,UINT m,WPARAM k,LPARAM l,UINT_PTR id,DWORD_PTR data){
         auto& panel=*reinterpret_cast<Panel*>(data);
+        if(id==Brightness&&IsWindowEnabled(b)){
+            if(m==WM_GETDLGCODE)return DLGC_WANTARROWS;
+            if(m==WM_LBUTTONDOWN||((m==WM_MOUSEMOVE||m==WM_LBUTTONUP)&&GetCapture()==b)){
+                if(m==WM_LBUTTONDOWN){SetFocus(b);SetCapture(b);}
+                RECT area{};GetClientRect(b,&area);
+                int inset=panel.px(10);
+                panel.adjustBrightness(MulDiv(short(LOWORD(l))-inset,255,max(1,int(area.right)-2*inset)));
+                if(m==WM_LBUTTONUP)ReleaseCapture();
+                return 0;
+            }
+            if(m==WM_KEYDOWN){
+                int v=panel.lamp.brightness;
+                if(k==VK_HOME)v=0;
+                else if(k==VK_END)v=255;
+                else if(k==VK_LEFT||k==VK_DOWN)--v;
+                else if(k==VK_RIGHT||k==VK_UP)++v;
+                else return DefSubclassProc(b,m,k,l);
+                panel.adjustBrightness(v);return 0;
+            }
+        }
         if(m==WM_ERASEBKGND)return 1; // paintButton covers the entire client area.
         if(m==WM_MOUSEMOVE&&panel.hoverId!=int(id)){
             panel.hoverId=int(id);
@@ -151,22 +198,41 @@ struct Panel {
         items.clear();hoverId=0;pointerX=-1;
         button(Home,14,92,156,44,L"运行概览",Nav);
         button(Control,14,144,156,44,L"风扇控制",Nav);
-        button(Care,14,196,156,44,L"滤网养护",Nav);
-        button(Options,14,271,156,44,L"软件设置",Nav);
+        button(Device,14,196,156,44,L"电源与灯光",Nav);
+        button(Care,14,248,156,44,L"滤网养护",Nav);
+        button(Options,14,323,156,44,L"软件设置",Nav);
         if(page==Options){
             button(GeneralTab,356,22,124,36,L"常规与日志",Tab);
             button(AboutTab,484,22,124,36,L"原理与更新",Tab);
         }
-        if(page==Control){
-            button(Follow,756,110,136,40,a.mode==Auto?L"已启用":L"启用自动跟随",
-                   a.mode==Auto?Link:Primary,a.mode!=Auto&&a.online&&a.fan.ok);
-            button(Pause,756,207,136,40,a.mode==Observe?L"仅监测中":L"切换为仅监测",
-                   a.mode==Observe?Link:Secondary,a.mode!=Observe);
+        if(page==Device){
+            const bool ready=lightReady();
+            button(a.standby?PowerOn:PowerOff,754,102,138,40,a.standby?L"开启底座":a.online?L"关闭底座…":L"底座不可用",
+                   a.standby?Primary:Secondary,a.controllable());
+            button(ResumePower,770,175,122,38,a.resumePower?L"自动开机已开启":L"自动开机已关闭",Toggle);
+            button(LightSwitch,770,256,122,38,ready&&!lamp.off?L"灯光已开启":L"灯光已关闭",Toggle,ready);
+            const wchar_t* effects[]={L"常亮",L"呼吸",L"渐变",L"追逐"};
+            const wchar_t* colors[]={L"红色",L"蓝色",L"绿色",L"紫色",L"橙色"};
+            const wchar_t* rates[]={L"慢速",L"适中",L"快速",L"最快"};
+            for(int j=0;j<4;j++)button(EffectFirst+j,346+j*138,318,132,36,effects[j],Segment,ready);
+            for(int j=0;j<5;j++)button(ColorFirst+j,346+j*110,367,104,36,colors[j],Segment,ready&&lamp.effect<=1);
+            button(Brightness,346,416,466,36,format(L"亮度 %d%%",percent(lamp.brightness)),Slider,ready);
+            for(int j=0;j<4;j++)button(SpeedFirst+j,346+j*138,465,132,36,rates[j],Segment,ready&&lamp.effect!=0);
+            button(LightReset,649,526,97,38,L"撤销修改",Secondary,changedLight());
+            button(LightApply,758,526,134,38,L"应用灯光",Primary,changedLight());
+        }else if(page==Control){
+            bool available=a.controllable();
+            button(Follow,756,110,136,40,a.mode==Auto?L"已启用":a.standby?L"开机并跟随":L"启用自动跟随",
+                   a.mode==Auto?Link:Primary,a.canFollow());
+            const bool observing=a.mode==Observe&&a.reason!=AwaitPower;
+            button(Pause,756,207,136,40,observing?L"仅监测中":a.reason==AwaitPower?L"取消本次恢复":L"切换为仅监测",
+                   observing?Link:Secondary,!observing);
             button(Minus,236,375,42,42,L"降低 25 RPM",Step,draft>FixedMin);
             button(Plus,426,375,42,42,L"提高 25 RPM",Step,draft<FixedMax);
             bool applied=a.mode==Fixed&&a.online&&draft==a.rpm;
-            button(Lock,752,375,140,42,applied?L"已应用":L"应用固定档位",applied?Link:Primary,a.online&&!applied);
-            button(Once,736,449,156,34,L"设定后完全退出…",Link,a.online);
+            button(Lock,752,375,140,42,applied?L"已应用":a.standby?L"开机并固定":L"应用固定档位",applied?Link:Primary,available&&!applied);
+            button(Once,736,449,156,34,L"设定后完全退出…",Link,available);
+            button(QuietMenu,683,528,209,38,wstring(L"静音 · ")+quietName(a.plan.choice),Choice);
         }else if(page==Care){
             button(ResetFilter,706,117,186,40,L"已清洁，重新校准…");
         }else if(page==Options&&about){
@@ -175,14 +241,15 @@ struct Panel {
             button(CheckNow,591,240,134,38,updates.busy?L"检查中…":L"立即检查",Secondary,!updates.busy);
             button(Releases,737,240,155,38,updates.newer()?L"查看新版本":L"查看发布页",updates.newer()?Primary:Secondary);
         }else if(page==Options){
-            button(Startup,770,96,122,38,login?L"开机启动已开启":L"开机启动已关闭",Toggle);
-            button(Remind,770,164,122,38,a.cfg.notify?L"托盘通知已开启":L"托盘通知已关闭",Toggle);
+            button(Startup,770,91,122,38,login?L"开机启动已开启":L"开机启动已关闭",Toggle);
+            button(ResumePower,770,152,122,38,a.resumePower?L"自动开机已开启":L"自动开机已关闭",Toggle);
+            button(Remind,770,213,122,38,a.cfg.notify?L"托盘通知已开启":L"托盘通知已关闭",Toggle);
             int h=a.cfg.filter.serviceHours;
-            button(Hours,751,228,141,38,h?format(L"%d 小时",h):L"不按时长提醒",Choice);
-            button(Logging,770,352,122,38,a.cfg.logs?L"日志已开启":L"日志已关闭",Toggle);
-            button(Capacity,751,418,141,38,format(L"%d MiB",a.cfg.capacity),Choice,a.cfg.logs);
-            button(Folder,236,481,144,37,L"打开日志目录");
-            button(SaveLogs,392,481,106,37,L"立即写盘",Secondary,a.cfg.logs);
+            button(Hours,751,274,141,38,h?format(L"%d 小时",h):L"不按时长提醒",Choice);
+            button(Logging,770,382,122,38,a.cfg.logs?L"日志已开启":L"日志已关闭",Toggle);
+            button(Capacity,751,444,141,38,format(L"%d MiB",a.cfg.capacity),Choice,a.cfg.logs);
+            button(Folder,236,498,144,37,L"打开日志目录");
+            button(SaveLogs,392,498,106,37,L"立即写盘",Secondary,a.cfg.logs);
         }
         button(Hide,14,490,156,41,L"收至托盘",Plain,a.canHide);
         button(Exit,14,536,156,41,L"完全退出",Plain);
@@ -196,7 +263,7 @@ struct Panel {
     static wchar_t navIcon(int id){
         switch(id){
         case Home:return 0xf246;case Control:return 0xe9e9;case Care:return 0xe90f;
-        case Options:return 0xe713;case Hide:return 0xe896;default:return 0xe7e8;
+        case Device:return 0xe706;case Options:return 0xe713;case Hide:return 0xe896;default:return 0xe7e8;
         }
     }
     void paintButton(HDC dc,const Btn& b,UINT state){
@@ -218,9 +285,25 @@ struct Panel {
             label(dc,48,0,102,h,b.text,b.style==Nav?15:14,c,chosen);
             if(b.id==Care&&(a.cfg.filter.flagged||a.cfg.filter.ageDue()))dot(dc,135,h/2-4,warn);
             if(b.id==Options&&updates.newer())dot(dc,135,h/2-4,accent);
+        }else if(b.style==Segment){
+            bool palette=b.id>=ColorFirst&&b.id<=ColorLast;
+            bool selected=b.enabled&&(palette?lamp.color==b.id-ColorFirst:
+                          b.id>=SpeedFirst?lamp.speed==SpeedLast-b.id:lamp.effect==b.id-EffectFirst);
+            box(dc,0,0,w,h,selected?mint:over?paper:!b.enabled?paper:white,7,selected?accent:over?slate:line);
+            if(palette){
+                constexpr COLORREF tones[]={RGB(206,55,65),RGB(47,106,210),RGB(37,154,87),RGB(148,77,197),RGB(231,118,22)};
+                dot(dc,19,11,b.enabled?tones[b.id-ColorFirst]:dim,14);
+            }
+            int inset=palette?19:0;
+            label(dc,inset,0,w-inset,h,b.text,14,selected?active:b.enabled?ink:sub,selected,DT_CENTER);
+        }else if(b.style==Slider){
+            int width=MulDiv(lamp.brightness,w-20,255);
+            box(dc,10,15,w-20,6,line,3);
+            if(b.enabled)box(dc,10,15,width,6,accent,3);
+            dot(dc,1+width,9,b.enabled?accent:dim,18);dot(dc,5+width,13,white,10);
         }else if(b.style==Toggle){
-            bool on=b.id==Startup?login:b.id==AutoCheck?updates.automatic:b.id==Logging?a.cfg.logs:a.cfg.notify;
-            label(dc,0,0,w-56,h,on?L"已开启":L"已关闭",14,on?accent:sub,false,DT_RIGHT);
+            bool on=b.id==LightSwitch?b.enabled&&!lamp.off:b.id==Startup?login:b.id==ResumePower?a.resumePower:b.id==AutoCheck?updates.automatic:b.id==Logging?a.cfg.logs:a.cfg.notify;
+            label(dc,0,0,w-56,h,!b.enabled?L"不可用":on?L"已开启":L"已关闭",14,on?accent:sub,false,DT_RIGHT);
             box(dc,w-44,7,44,24,on?(over?active:accent):over?slate:sub,12);
             dot(dc,w-(on?21:41),10,white,18);
         }else{
@@ -249,6 +332,9 @@ struct Panel {
     bool trouble()const{return stale||!a.online||(!a.fan.ok&&!a.transition)||a.reason==Unexpected;}
     wstring mode()const{
         if(stale)return L"更新中断";
+        if(a.reason==AwaitPower)return L"等待来电";
+        if(a.reason==PoweredOff)return L"已关机";
+        if(a.reason==WakeFailed)return L"请检查";
         if(!a.online)return L"未连接";
         if(a.mode==Auto)return !a.fan.ok&&!a.transition?L"保护供气":L"自动跟随";
         if(a.mode==Fixed)return L"固定档位";
@@ -262,16 +348,17 @@ struct Panel {
         box(dc,0,0,W,H,paper);box(dc,0,0,Rail,H,white);rule(dc,Rail-1,0,H,line,true);
         DrawIconEx(dc,px(21),px(25),icon,px(32),px(32),0,nullptr,DI_NORMAL);
         label(dc,61,22,121,36,L"FonControl",21,ink,true,DT_LEFT,1);
-        rule(dc,21,255,142);rule(dc,21,474,142);rule(dc,21,596,142);
+        rule(dc,21,307,142);rule(dc,21,474,142);rule(dc,21,596,142);
         label(dc,29,599,134,41,L"VERSION   " FC_VERSION_W,12,sub,true,DT_LEFT,1);
-        const wchar_t* title=page==Home?L"运行概览":page==Control?L"风扇控制":page==Care?L"滤网养护":L"软件设置";
-        label(dc,Left,20,130,40,title,25,ink,true);
-        if(page==Home||page==Control)
-            badge(dc,329,28,82,mode(),trouble()?warn:accent,trouble()?amber:mint);
+        const wchar_t* title=page==Home?L"运行概览":page==Control?L"风扇控制":page==Device?L"电源与灯光":page==Care?L"滤网养护":L"软件设置";
+        label(dc,Left,20,152,40,title,25,ink,true);
+        if(page==Home||page==Control||page==Device)
+            badge(dc,page==Device?355:329,28,82,mode(),trouble()?warn:accent,trouble()?amber:mint);
         label(dc,687,22,108,36,L"llano V16",16,slate,true,DT_RIGHT,1);
         rule(dc,811,31,18,line,true);
         dot(dc,827,36,a.online&&!stale?accent:warn);
-        label(dc,844,22,79,36,stale?L"更新中断":a.online?L"USB 已连接":L"USB 断开",13,a.online&&!stale?accent:warn);
+        label(dc,844,22,79,36,stale?L"更新中断":a.online?L"USB 已连接":a.reason==PoweredOff?L"底座已关机":
+              a.reason==WakeFailed?L"开机未确认":L"USB 断开",13,a.online&&!stale?accent:warn);
         rule(dc,Left,599,Span);
         bool notice=GetTickCount64()<noteUntil;
         wstring footer=stale?L"后台未响应，显示的是上次读数":a.failed||!a.saved?
@@ -279,6 +366,7 @@ struct Panel {
             page==Options&&about?L"仅查询 GitHub 版本，不上传硬件读数或日志":
             page==Options?(a.ecoAccepted?L"后台节能优先，核心由 Windows 调度":L"后台使用 Windows 默认调度"):
             page==Control?L"程序只调整底座，不修改笔记本内扇设置":
+            page==Device?L"开关立即生效，灯效参数需点击“应用灯光”":
             page==Care?L"偏离也可能来自密封松动或进风口遮挡":
             L"底座显示 USB 设定值，内扇显示实测转速";
         label(dc,Left,600,471,42,footer,13,stale||a.failed||!a.saved?red:notice?accent:sub,notice);
@@ -293,11 +381,13 @@ struct Panel {
         if(value>0){
             int extent=label(dc,x-1,120,143,58,to_wstring(value),43,white,true,DT_LEFT,1);
             label(dc,x+extent+8,140,55,30,L"RPM",15,dim,true,DT_LEFT,1);
-        }else label(dc,x,121,186,55,value==0?L"已停转":!i?L"未连接":a.transition?L"启停中":L"读数异常",25,
+        }else label(dc,x,121,186,55,value==0?L"已停转":!i?mode():a.transition?L"启停中":L"读数异常",25,
                    value==0?white:RGB(255,211,146),true);
         if(!i){
-            wstring detail=!a.online?L"检查 USB 连接":a.mode==Observe?L"程序仅读取设定":a.mode==Fixed?L"当前档位保持不变":
-                !a.fan.ok&&!a.transition?L"传感器保护生效":a.down?L"正在等待降速":
+            wstring detail=a.reason==AwaitPower?L"重连后核对并恢复":a.reason==PoweredOff?L"可在电源与灯光页开机":
+                !a.online?L"检查 USB 连接":a.mode==Observe?L"程序仅读取设定":a.mode==Fixed?L"当前档位保持不变":
+                !a.fan.ok&&!a.transition?L"传感器保护生效":a.waitSeconds?L"正在等待降速":
+                a.minimum&&a.rpm<500?format(L"静音 %ls 组 · 低需求",a.minimum==325?L"A":L"B"):
                 format(L"基础 %d    补偿 +%d",a.base,a.trim);
             label(dc,x,178,192,29,detail,14,dim);
         }else if(value>=0){
@@ -381,8 +471,8 @@ struct Panel {
     }
     wstring explanation()const{
         if(stale)return L"后台响应中断，请稍后再试";
-        if(!a.online||a.mode!=Auto||!a.fan.ok||a.transition)return a.status;
-        if(a.down)return format(L"目标转速降低，若保持稳定，约 %d 秒后降速",16-a.down);
+        if(!a.online||a.mode!=Auto||!a.fan.ok||a.transition||a.quietStatus||a.peakDrop)return a.status;
+        if(a.waitSeconds)return format(L"目标转速降低，若保持稳定，约 %d 秒后降速",a.waitSeconds);
         if(!a.fan.cpu||!a.fan.gpu)return a.status;
         if(a.trim>0)return format(L"基础设定 %d RPM，按内扇转速偏差补偿 %d RPM",a.base,a.trim);
         int c=percent(a.fan.cp),g=percent(a.fan.gp);
@@ -406,16 +496,32 @@ struct Panel {
         label(dc,694,537,208,31,L"已运行 "+runtime(),14,slate);
     }
     wstring fixedCaption()const{
+        if(a.standby)return L"应用档位时将开启底座";
         if(!a.online)return L"请先连接底座";
         if(draft==a.rpm)return a.mode==Fixed?L"此档位已生效":L"与当前设定相同";
         if(draft==a.cfg.fixed&&a.saved)return format(L"已保存  ·  当前 %d RPM",a.rpm);
         return format(L"当前 %d RPM  ·  新值未应用",a.rpm);
     }
+    wstring quietCaption()const{
+        if(a.mode!=Auto)return L"静音方案仅在自动跟随时生效";
+        if(a.plan.choice==QuietTrial){
+            if(!a.minimum)return L"对照未运行 · 常规自动下限 500 RPM";
+            bool first=a.minimum==325;
+            time_t at=first?a.plan.change:a.plan.end;
+            tm t{};
+            if(!localtime_s(&t,&at))
+                return format(L"%ls 组 · 最低 %d RPM  /  %02d 月 %02d 日 %02d:%02d %ls",
+                    first?L"A":L"B",a.minimum,t.tm_mon+1,t.tm_mday,t.tm_hour,t.tm_min,first?L"切至 B 组":L"结束");
+        }
+        if(a.minimum==300)return L"双停 300 · 双扇 28% 时 375 · 夜间仅 CPU 40% 时最低 400 RPM";
+        if(a.minimum==325)return L"双停 325 · 双扇 28% 时 400 · 仅 CPU 40% 时 475 RPM";
+        return L"常规自动范围 500–1100 RPM · 静音方案可降低低负载转速";
+    }
     void control(HDC dc){
         card(dc,78,196);
         for(int i=0;i<2;i++){
             int y=100+i*97;
-            bool selected=i?a.mode==Observe:a.mode==Auto;
+            bool selected=i?a.mode==Observe&&a.reason!=AwaitPower:a.mode==Auto;
             box(dc,236,y+7,43,43,selected?mint:paper,9);
             glyph(dc,245,y+16,21,i?0xe9d9:0xec4a,selected?accent:slate);
             label(dc,295,y-3,180,30,i?L"仅监测":L"自动跟随",17,ink,true);
@@ -434,9 +540,31 @@ struct Panel {
         label(dc,236,448,483,36,L"退出程序后将停止跟随、日志记录和提醒。",13,sub);
         box(dc,Left,512,Span,70,trouble()?amber:mint,10);
         glyph(dc,233,536,18,0xe946,trouble()?warn:accent);
-        label(dc,265,520,626,27,a.online?format(L"底座当前设定    %d RPM",a.rpm):L"底座未连接",14,trouble()?warn:active,true);
-        label(dc,265,547,626,25,trouble()||a.mode!=Auto?a.status:
-            L"自动基础范围 500–1100 RPM。需求降低持续 16 秒后，每次最多降 100 RPM。",13,slate);
+        label(dc,265,520,410,27,a.online?format(L"底座当前设定    %d RPM",a.rpm):L"底座"+mode(),14,trouble()?warn:active,true);
+        label(dc,265,547,410,25,trouble()?a.status:quietCaption(),13,slate);
+    }
+    void device(HDC dc){
+        card(dc,78,150);
+        glyph(dc,235,109,22,0xe7e8,a.online?accent:sub);
+        label(dc,278,92,450,30,a.online?L"底座已开启":a.standby?L"底座已关闭":mode(),17,ink,true);
+        label(dc,278,121,458,26,a.online?format(L"当前设定 %d RPM  ·  软件关机将停止调速",a.rpm):
+              a.standby?L"单独开机后保持仅监测，也可前往风扇控制选择模式。":a.status,13,slate);
+        rule(dc,236,159,656);
+        label(dc,236,166,472,26,L"自动开机",15,ink,true);
+        label(dc,236,193,516,26,L"自动跟随或固定档位下，触摸关机和断电重连后会重新开机。",13,sub);
+        card(dc,243,339);
+        label(dc,236,255,144,40,L"底座灯光",17,ink,true);
+        rule(dc,236,305,656);
+        label(dc,236,318,106,36,L"灯光效果",14,slate);
+        label(dc,236,367,106,36,L"预设颜色",14,slate);
+        label(dc,236,416,106,36,L"亮度",14,slate);
+        label(dc,818,416,74,36,lightReady()?format(L"%d%%",percent(lamp.brightness)):L"—",15,ink,true,DT_RIGHT);
+        label(dc,236,465,106,36,L"动画速度",14,slate);
+        rule(dc,236,513,656);
+        label(dc,236,526,400,38,!lightReady()?a.standby?L"开启底座后可调整灯光":L"等待有效的灯光状态":
+              changedLight()?L"有未应用的修改":lamp.off?L"灯光已关闭，保留当前参数":
+              !lamp.brightness?L"亮度为零，调高亮度后可见":lamp.effect>=2?L"此效果由底座自动变换颜色":
+              lamp.effect==0?L"常亮模式不使用动画速度":L"已与底座同步",13,changedLight()?warn:sub,changedLight());
     }
     void care(HDC dc){
         const auto& f=a.cfg.filter;
@@ -446,7 +574,7 @@ struct Panel {
             f.ageDue()?L"已到维护时间":L"未发现持续偏离",18,due?warn:ink,true);
         label(dc,236,124,465,29,L"累计运行 "+runtime()+(f.serviceHours?
               format(L"    /    提醒周期 %d 小时",f.serviceHours):L"    /    未启用时长提醒"),14,slate);
-        label(dc,236,154,641,27,L"清洁滤网后再重新校准，程序会按档位学习新的补偿基准。",13,sub);
+        label(dc,236,154,641,27,L"养护到期和持续偏离仅提醒，不改变转速。清洁滤网后可重新校准。",13,sub);
         card(dc,213,369);
         label(dc,236,227,273,35,L"各档位监测",17,ink,true);
         int ix=a.mode==Auto?binFor(a.fan):-1;
@@ -494,30 +622,33 @@ struct Panel {
     }
     void options(HDC dc){
         if(about){information(dc);return;}
-        card(dc,78,208);
+        card(dc,78,248);
         auto row=[&](int y,const wchar_t* caption,const wchar_t* detail){
             label(dc,236,y+5,487,28,caption,15,ink,true);
             label(dc,236,y+32,498,26,detail,13,sub);
         };
-        row(81,L"登录 Windows 时启动",L"启动后收至托盘，保留上次的控制模式。实体旋钮优先。");
-        rule(dc,236,148,656);
-        row(149,L"滤网托盘通知",L"维护到期或持续偏离时提醒。关闭后仍可在滤网养护中查看。");
-        rule(dc,236,215,656);
-        row(216,L"维护提醒周期",L"按底座连接时长累计。关闭时长提醒后仍会检查持续偏离。");
-        label(dc,Left,298,286,39,L"本地日志",17,ink,true);
-        card(dc,338,244);
-        row(339,L"记录运行日志",L"默认关闭。仅排查问题或优化时开启，记录保存在本机。");
-        rule(dc,236,405,656);
-        row(406,L"日志总上限",L"按需占用磁盘，达到上限后轮换较早的记录。");
-        label(dc,521,481,369,37,a.cfg.logs?format(L"待写入 %.1f KiB",a.pending/1024.0):L"日志已关闭",13,sub,false,DT_RIGHT);
-        rule(dc,236,533,656);
-        label(dc,236,539,655,36,a.cfg.logs?L"常规每 5 分钟批量写入。完全退出时保存最后一批记录。":
+        row(78,L"登录 Windows 时启动",L"启动后收至托盘，保留上次的控制模式。实体旋钮优先。");
+        rule(dc,236,140,656);
+        row(139,L"底座自动开机",L"跟随或固定档位下，触摸关机或重连后恢复。要保持关闭，请用软件关机。");
+        rule(dc,236,201,656);
+        row(200,L"滤网托盘通知",L"维护到期或持续偏离时提醒。关闭后仍可在滤网养护中查看。");
+        rule(dc,236,262,656);
+        row(261,L"维护提醒周期",L"按底座连接时长累计。关闭时长提醒后仍会检查持续偏离。");
+        label(dc,Left,328,286,39,L"本地日志",17,ink,true);
+        card(dc,368,214);
+        row(369,L"记录运行日志",L"默认关闭。仅排查问题或优化时开启，记录保存在本机。");
+        rule(dc,236,430,656);
+        row(431,L"日志总上限",L"按需占用磁盘，达到上限后轮换较早的记录。");
+        label(dc,521,498,369,37,a.cfg.logs?format(L"待写入 %.1f KiB",a.pending/1024.0):L"日志已关闭",13,sub,false,DT_RIGHT);
+        rule(dc,236,544,656);
+        label(dc,236,545,655,34,a.cfg.logs?L"常规每 5 分钟批量写入。完全退出时保存最后一批记录。":
               L"日志关闭时，自动跟随、转速趋势和滤网提醒仍可正常使用。",13,sub);
     }
     void draw(HDC dc){
         frame(dc);
         if(page==Home)home(dc);
         else if(page==Control)control(dc);
+        else if(page==Device)device(dc);
         else if(page==Care)care(dc);
         else options(dc);
     }
